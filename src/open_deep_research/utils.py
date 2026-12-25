@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import time
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -116,13 +117,22 @@ async def tavily_search(
         """No-op function for results without raw content."""
         return None
     
+    thread_id = (config or {}).get("configurable", {}).get("thread_id")
+    
+    async def summarize_once(url: str, webpage_content: str) -> str:
+        """Summarize a page, or reuse its summary from an earlier search in this conversation."""
+        if summary := get_page_summary(thread_id, url, webpage_content):
+            return summary
+        summary = await summarize_webpage(summarization_model, webpage_content)
+        # A failed summary comes back as the page's own text: try again next time
+        if summary != webpage_content:
+            save_page_summary(thread_id, url, webpage_content, summary)
+        return summary
+    
     summarization_tasks = [
         noop() if not result.get("raw_content") 
-        else summarize_webpage(
-            summarization_model, 
-            result['raw_content'][:max_char_to_include]
-        )
-        for result in unique_results.values()
+        else summarize_once(url, result['raw_content'][:max_char_to_include])
+        for url, result in unique_results.items()
     ]
     
     # Step 5: Execute all summarization tasks in parallel
@@ -161,6 +171,32 @@ async def tavily_search(
         formatted_output += "\n\n" + "-" * 80 + "\n"
     
     return formatted_output + failure_note
+
+# Summaries of pages already read, by conversation and URL: (time saved, length of the page's text, summary)
+PAGE_SUMMARY_MAX_AGE_SECONDS = 30 * 60
+MAX_PAGE_SUMMARIES = 1000
+page_summaries: Dict[tuple[str, str], tuple[float, int, str]] = {}
+
+def get_page_summary(thread_id: str | None, url: str, webpage_content: str) -> str | None:
+    """Return the summary this conversation already has of a page, if it is recent and covers the page's text."""
+    saved = page_summaries.get((str(thread_id), url)) if thread_id else None
+    if saved is None:
+        return None
+    saved_at, content_length, summary = saved
+    # Much more text than last time means the earlier summary may have missed something
+    if time.monotonic() - saved_at > PAGE_SUMMARY_MAX_AGE_SECONDS or len(webpage_content) > content_length * 1.2:
+        return None
+    return summary
+
+def save_page_summary(thread_id: str | None, url: str, webpage_content: str, summary: str) -> None:
+    """Keep a page's summary for later searches in the same conversation, dropping the oldest when full."""
+    if not thread_id:
+        return
+    key = (str(thread_id), url)
+    page_summaries.pop(key, None)
+    page_summaries[key] = (time.monotonic(), len(webpage_content), summary)
+    while len(page_summaries) > MAX_PAGE_SUMMARIES:
+        page_summaries.pop(next(iter(page_summaries)))
 
 def is_government_url(url: str) -> bool:
     """Check whether a URL is on a domain reserved for governments, such as .gov or .gov.uk."""
