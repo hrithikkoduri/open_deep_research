@@ -24,6 +24,12 @@ class ResearchComplete(BaseModel):
 class Summary(BaseModel):
     """Research summary with key findings."""
     
+    publisher: str = Field(
+        description="Who published the page, as the page names it. Empty if the page does not say.",
+    )
+    published: str = Field(
+        description="The date the page carries for itself, as written, such as in a byline or a line like 'Publisher name, March 2024'. Empty if it has none. Never the date of an event the page describes.",
+    )
     summary: str
     key_excerpts: str
 
@@ -38,6 +44,19 @@ class ClarifyWithUser(BaseModel):
     )
     verification: str = Field(
         description="Verify message that we will start research after the user has provided the necessary information.",
+    )
+
+class ActionCheck(BaseModel):
+    """Whether a tool call may run without going beyond what the user asked for."""
+    
+    changes_something: bool = Field(
+        description="True if the call creates, changes, sends, orders, cancels or deletes anything. False if it only reads.",
+    )
+    user_agreed: bool = Field(
+        description="True only if the user's own messages ask for or approve this exact action.",
+    )
+    reason: str = Field(
+        description="One short sentence explaining the decision.",
     )
 
 class ResearchQuestion(BaseModel):
@@ -59,6 +78,12 @@ def override_reducer(current_value, new_value):
     else:
         return operator.add(current_value, new_value)
     
+def merge_actions(current_value, new_value):
+    """Reducer that adds actions not recorded yet, so passing them between graphs never repeats one."""
+    current_value = current_value or []
+    known_ids = {action["id"] for action in current_value}
+    return current_value + [action for action in new_value or [] if action["id"] not in known_ids]
+
 class AgentInputState(MessagesState):
     """InputState is only 'messages'."""
 
@@ -70,6 +95,9 @@ class AgentState(MessagesState):
     raw_notes: Annotated[list[str], override_reducer] = []
     notes: Annotated[list[str], override_reducer] = []
     final_report: str
+    asked_clarification: bool
+    conversation: str
+    actions_taken: Annotated[list[dict], merge_actions]
 
 class SupervisorState(TypedDict):
     """State for the supervisor that manages research tasks."""
@@ -79,6 +107,8 @@ class SupervisorState(TypedDict):
     notes: Annotated[list[str], override_reducer] = []
     research_iterations: int = 0
     raw_notes: Annotated[list[str], override_reducer] = []
+    conversation: str
+    actions_taken: Annotated[list[dict], merge_actions]
 
 class ResearcherState(TypedDict):
     """State for individual researchers conducting research."""
@@ -88,9 +118,12 @@ class ResearcherState(TypedDict):
     research_topic: str
     compressed_research: str
     raw_notes: Annotated[list[str], override_reducer] = []
+    conversation: str
+    actions_taken: Annotated[list[dict], merge_actions]
 
 class ResearcherOutputState(BaseModel):
     """Output state from individual researchers."""
     
     compressed_research: str
     raw_notes: Annotated[list[str], override_reducer] = []
+    actions_taken: Annotated[list[dict], merge_actions] = []

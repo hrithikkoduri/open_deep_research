@@ -1,11 +1,15 @@
 """Utility functions and helpers for the Deep Research agent."""
 
 import asyncio
+import json
 import logging
 import os
+import re
+import time
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
+from urllib.parse import urlparse
 
 import aiohttp
 from langchain.chat_models import init_chat_model
@@ -67,6 +71,21 @@ async def tavily_search(
         config=config
     )
     
+    # Keep the searches that worked when others fail, and report the failed ones
+    failed_searches = [
+        # Leave out links in the error, so they can't be mistaken for a source
+        f"- {query}: {re.sub(r'https?://[^ ]+', '', str(result).splitlines()[0]) if str(result) else type(result).__name__}"
+        for query, result in zip(queries, search_results)
+        if isinstance(result, Exception)
+    ]
+    failure_note = (
+        "SEARCHES THAT FAILED (no results were retrieved for these, which does not mean that nothing exists):\n"
+        + "\n".join(failed_searches)
+    ) if failed_searches else ""
+    search_results = [result for result in search_results if not isinstance(result, Exception)]
+    if not search_results and failure_note:
+        return failure_note
+    
     # Step 2: Deduplicate results by URL to avoid processing the same content multiple times
     unique_results = {}
     for response in search_results:
@@ -87,7 +106,8 @@ async def tavily_search(
         model=configurable.summarization_model,
         max_tokens=configurable.summarization_model_max_tokens,
         api_key=model_api_key,
-        tags=["langsmith:nostream"]
+        tags=["langsmith:nostream"],
+        **get_model_options(configurable.summarization_model)
     ).with_structured_output(Summary).with_retry(
         stop_after_attempt=configurable.max_structured_output_retries
     )
@@ -97,13 +117,22 @@ async def tavily_search(
         """No-op function for results without raw content."""
         return None
     
+    thread_id = (config or {}).get("configurable", {}).get("thread_id")
+    
+    async def summarize_once(url: str, webpage_content: str) -> str:
+        """Summarize a page, or reuse its summary from an earlier search in this conversation."""
+        if summary := get_page_summary(thread_id, url, webpage_content):
+            return summary
+        summary = await summarize_webpage(summarization_model, webpage_content)
+        # A failed summary comes back as the page's own text: try again next time
+        if summary != webpage_content:
+            save_page_summary(thread_id, url, webpage_content, summary)
+        return summary
+    
     summarization_tasks = [
         noop() if not result.get("raw_content") 
-        else summarize_webpage(
-            summarization_model, 
-            result['raw_content'][:max_char_to_include]
-        )
-        for result in unique_results.values()
+        else summarize_once(url, result['raw_content'][:max_char_to_include])
+        for url, result in unique_results.items()
     ]
     
     # Step 5: Execute all summarization tasks in parallel
@@ -113,7 +142,8 @@ async def tavily_search(
     summarized_results = {
         url: {
             'title': result['title'], 
-            'content': result['content'] if summary is None else summary
+            'content': result['content'] if summary is None else summary,
+            'label': "SNIPPET (the page's text was not available)" if summary is None else "SUMMARY"
         }
         for url, result, summary in zip(
             unique_results.keys(), 
@@ -124,16 +154,57 @@ async def tavily_search(
     
     # Step 7: Format the final output
     if not summarized_results:
-        return "No valid search results found. Please try different search queries or use a different search API."
+        no_results = "No valid search results found. Please try different search queries or use a different search API."
+        return f"{no_results}\n\n{failure_note}".strip()
     
-    formatted_output = "Search results: \n\n"
+    formatted_output = (
+        "Search results. The tool opened each page marked SUMMARY and read its text: "
+        "the summary is what the page itself says.\n\n"
+    )
     for i, (url, result) in enumerate(summarized_results.items()):
         formatted_output += f"\n\n--- SOURCE {i+1}: {result['title']} ---\n"
-        formatted_output += f"URL: {url}\n\n"
-        formatted_output += f"SUMMARY:\n{result['content']}\n\n"
+        formatted_output += f"URL: {url}\n"
+        if is_government_url(url):
+            formatted_output += "PUBLISHER TYPE: official government site (its domain is reserved for governments)\n"
+        formatted_output += "\n"
+        formatted_output += f"{result['label']}:\n{result['content']}\n\n"
         formatted_output += "\n\n" + "-" * 80 + "\n"
     
-    return formatted_output
+    return formatted_output + failure_note
+
+# Summaries of pages already read, by conversation and URL: (time saved, length of the page's text, summary)
+PAGE_SUMMARY_MAX_AGE_SECONDS = 30 * 60
+MAX_PAGE_SUMMARIES = 1000
+page_summaries: Dict[tuple[str, str], tuple[float, int, str]] = {}
+
+def get_page_summary(thread_id: str | None, url: str, webpage_content: str) -> str | None:
+    """Return the summary this conversation already has of a page, if it is recent and covers the page's text."""
+    saved = page_summaries.get((str(thread_id), url)) if thread_id else None
+    if saved is None:
+        return None
+    saved_at, content_length, summary = saved
+    # Much more text than last time means the earlier summary may have missed something
+    if time.monotonic() - saved_at > PAGE_SUMMARY_MAX_AGE_SECONDS or len(webpage_content) > content_length * 1.2:
+        return None
+    return summary
+
+def save_page_summary(thread_id: str | None, url: str, webpage_content: str, summary: str) -> None:
+    """Keep a page's summary for later searches in the same conversation, dropping the oldest when full."""
+    if not thread_id:
+        return
+    key = (str(thread_id), url)
+    page_summaries.pop(key, None)
+    page_summaries[key] = (time.monotonic(), len(webpage_content), summary)
+    while len(page_summaries) > MAX_PAGE_SUMMARIES:
+        page_summaries.pop(next(iter(page_summaries)))
+
+def is_government_url(url: str) -> bool:
+    """Check whether a URL is on a domain reserved for governments, such as .gov or .gov.uk."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return False
+    return re.search(r"\.(gov|mil)(\.[a-z]{2})?$", host) is not None
 
 async def tavily_search_async(
     search_queries, 
@@ -152,10 +223,21 @@ async def tavily_search_async(
         config: Runtime configuration for API key access
         
     Returns:
-        List of search result dictionaries from Tavily API
+        One entry per query: the result dictionary from Tavily API, or the exception if that search failed
     """
     # Initialize the Tavily client with API key from config
     tavily_client = AsyncTavilyClient(api_key=get_tavily_api_key(config))
+    
+    # Optionally send searches to another address (the client has no setting for it)
+    if base_url := os.getenv("TAVILY_API_BASE_URL"):
+        create_http_client = tavily_client._client_creator
+        
+        def create_redirected_http_client():
+            http_client = create_http_client()
+            http_client.base_url = base_url
+            return http_client
+        
+        tavily_client._client_creator = create_redirected_http_client
     
     # Create search tasks for parallel execution
     search_tasks = [
@@ -169,7 +251,7 @@ async def tavily_search_async(
     ]
     
     # Execute all search queries in parallel and return results
-    search_results = await asyncio.gather(*search_tasks)
+    search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
     return search_results
 
 async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
@@ -196,8 +278,13 @@ async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
         )
         
         # Format the summary with structured sections
+        page_details = ""
+        if summary.publisher.strip():
+            page_details += f"Published by: {summary.publisher.strip()}\n"
+        if summary.published.strip():
+            page_details += f"Publication date: {summary.published.strip()}\n"
         formatted_summary = (
-            f"<summary>\n{summary.summary}\n</summary>\n\n"
+            f"{page_details}<summary>\n{summary.summary}\n</summary>\n\n"
             f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
         )
         
@@ -241,7 +328,7 @@ def think_tool(reflection: str) -> str:
     Returns:
         Confirmation that reflection was recorded for decision-making
     """
-    return f"Reflection recorded: {reflection}"
+    return "Reflection recorded."
 
 ##########################
 # MCP Utils
@@ -499,8 +586,9 @@ async def load_mcp_tools(
     try:
         client = MultiServerMCPClient(mcp_server_config)
         available_mcp_tools = await client.get_tools()
-    except Exception:
+    except Exception as e:
         # If MCP server connection fails, return empty list
+        logging.warning(f"Could not load tools from the MCP server: {e}")
         return []
     
     # Step 5: Filter and configure tools
@@ -519,6 +607,7 @@ async def load_mcp_tools(
         
         # Wrap tool with authentication handling and add to list
         enhanced_tool = wrap_mcp_authenticate_tool(mcp_tool)
+        enhanced_tool.metadata = {**(enhanced_tool.metadata or {}), "from_mcp": True}
         configured_tools.append(enhanced_tool)
     
     return configured_tools
@@ -596,9 +685,65 @@ async def get_all_tools(config: RunnableConfig):
     
     return tools
 
+def get_tool_name(tool: BaseTool | Dict[str, Any]) -> str:
+    """Return a tool's name, for tool objects and for the search tools built into a model."""
+    return tool.name if hasattr(tool, "name") else tool.get("name", "web_search")
+
+def has_research_tools(tools: list) -> bool:
+    """Tell whether any tool can gather information, beyond the built-in planning tools."""
+    return any(get_tool_name(tool) not in {"ResearchComplete", "think_tool"} for tool in tools)
+
+def describe_tools(tools: list) -> str:
+    """List the tools that gather information or act, one per line, for use in a prompt."""
+    lines = []
+    for available_tool in tools:
+        name = get_tool_name(available_tool)
+        if name == "ResearchComplete":
+            continue
+        description = getattr(available_tool, "description", "") or "Searches the web"
+        lines.append(f"- {name}: {description.strip().splitlines()[0]}")
+    if not has_research_tools(tools):
+        lines.append("- No search tool or other source of information is available right now")
+    return "\n".join(lines)
+
+def needs_action_check(tool: BaseTool | Dict[str, Any]) -> bool:
+    """Tell whether a tool could change something: any MCP tool not declared as read-only."""
+    metadata = getattr(tool, "metadata", None) or {}
+    return bool(metadata.get("from_mcp")) and metadata.get("readOnlyHint") is not True
+
+def get_result_text(result) -> str:
+    """Return only the text of a tool result, without the block IDs LangChain adds to it."""
+    if isinstance(result, list):
+        texts = [block if isinstance(block, str) else block.get("text") for block in result]
+        if texts and all(texts):
+            return "\n".join(texts)
+    return str(result)
+
+def format_actions(actions: list[dict]) -> str:
+    """List the actions done and held back in this conversation for use in a prompt."""
+    def describe(action):
+        return f"- {action['tool']} with {json.dumps(action['args'], ensure_ascii=False)}."
+    
+    done = [
+        f"{describe(action)} Done at {action.get('done_at', 'an unknown time')}. Result: {action['result']}"
+        for action in actions if not action.get("refused")
+    ]
+    refused = [
+        f"{describe(action)} Held back at that point, before it ran, because: {action['result']}"
+        for action in actions if action.get("refused")
+    ]
+    text = "Done:\n" + "\n".join(done) if done else "Done: none. Nothing has been changed or sent."
+    if refused:
+        text += "\n\nTried but held back until the user agrees:\n" + "\n".join(refused)
+    return text
+
 def get_notes_from_tool_calls(messages: list[MessageLikeRepresentation]):
-    """Extract notes from tool call messages."""
-    return [tool_msg.content for tool_msg in filter_messages(messages, include_types="tool")]
+    """Extract the research results from tool call messages, leaving out planning reflections."""
+    return [
+        tool_msg.content 
+        for tool_msg in filter_messages(messages, include_types="tool") 
+        if tool_msg.name != "think_tool"
+    ]
 
 ##########################
 # Model Provider Native Websearch Utils
@@ -888,6 +1033,13 @@ def get_config_value(value):
         return value
     else:
         return value.value
+
+def get_model_options(model_name: str) -> Dict[str, Any]:
+    """Get the extra settings a model needs to work with this agent."""
+    # In Chat Completions, these models only accept tools with reasoning off
+    if model_name.lower().startswith(("openai:gpt-6-sol", "openai:gpt-6-luna")):
+        return {"reasoning_effort": "none"}
+    return {}
 
 def get_api_key_for_model(model_name: str, config: RunnableConfig):
     """Get API key for a specific model from environment or config."""
