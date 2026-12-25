@@ -131,7 +131,8 @@ async def tavily_search(
     summarized_results = {
         url: {
             'title': result['title'], 
-            'content': result['content'] if summary is None else summary
+            'content': result['content'] if summary is None else summary,
+            'label': "SNIPPET (the page's text was not available)" if summary is None else "SUMMARY"
         }
         for url, result, summary in zip(
             unique_results.keys(), 
@@ -145,11 +146,14 @@ async def tavily_search(
         no_results = "No valid search results found. Please try different search queries or use a different search API."
         return f"{no_results}\n\n{failure_note}".strip()
     
-    formatted_output = "Search results: \n\n"
+    formatted_output = (
+        "Search results. The tool opened each page marked SUMMARY and read its text: "
+        "the summary is what the page itself says.\n\n"
+    )
     for i, (url, result) in enumerate(summarized_results.items()):
         formatted_output += f"\n\n--- SOURCE {i+1}: {result['title']} ---\n"
         formatted_output += f"URL: {url}\n\n"
-        formatted_output += f"SUMMARY:\n{result['content']}\n\n"
+        formatted_output += f"{result['label']}:\n{result['content']}\n\n"
         formatted_output += "\n\n" + "-" * 80 + "\n"
     
     return formatted_output + failure_note
@@ -271,7 +275,7 @@ def think_tool(reflection: str) -> str:
     Returns:
         Confirmation that reflection was recorded for decision-making
     """
-    return f"Reflection recorded: {reflection}"
+    return "Reflection recorded."
 
 ##########################
 # MCP Utils
@@ -655,13 +659,19 @@ def needs_action_check(tool: BaseTool | Dict[str, Any]) -> bool:
     return bool(metadata.get("from_mcp")) and metadata.get("readOnlyHint") is not True
 
 def format_actions(actions: list[dict]) -> str:
-    """List the actions taken in this conversation for use in a prompt."""
-    if not actions:
-        return "None. Nothing has been changed or sent."
-    return "\n".join(
-        f"- {action['tool']} with {json.dumps(action['args'], ensure_ascii=False)}. Result: {action['result']}"
-        for action in actions
-    )
+    """List the actions done and held back in this conversation for use in a prompt."""
+    def describe(action):
+        return f"- {action['tool']} with {json.dumps(action['args'], ensure_ascii=False)}."
+    
+    done = [f"{describe(action)} Result: {action['result']}" for action in actions if not action.get("refused")]
+    refused = [
+        f"{describe(action)} Held back at that point, before it ran, because: {action['result']}"
+        for action in actions if action.get("refused")
+    ]
+    text = "Done:\n" + "\n".join(done) if done else "Done: none. Nothing has been changed or sent."
+    if refused:
+        text += "\n\nTried but held back until the user agrees:\n" + "\n".join(refused)
+    return text
 
 def get_notes_from_tool_calls(messages: list[MessageLikeRepresentation]):
     """Extract the research results from tool call messages, leaving out planning reflections."""

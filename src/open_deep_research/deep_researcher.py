@@ -178,7 +178,8 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
     prompt_content = transform_messages_into_research_topic_prompt.format(
         messages=get_buffer_string(messages),
         date=get_today_str(),
-        tools=tools
+        tools=tools,
+        actions_taken=format_actions(state.get("actions_taken", []))
     )
     response = await research_model.ainvoke([HumanMessage(content=prompt_content)])
     
@@ -311,9 +312,8 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
     ]
     
     for tool_call in think_tool_calls:
-        reflection_content = tool_call["args"]["reflection"]
         all_tool_messages.append(ToolMessage(
-            content=f"Reflection recorded: {reflection_content}",
+            content="Reflection recorded.",
             name="think_tool",
             tool_call_id=tool_call["id"]
         ))
@@ -573,9 +573,16 @@ async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Co
         )
         if check.changes_something and not check.user_agreed:
             observations[tool_call["id"]] = (
-                f"NOT DONE: {tool_call['name']} changes something, and the user has not agreed to this. "
-                f"{check.reason} Do not try again. Report that it was not done."
+                f"NOT DONE: {tool_call['name']} changes something and needs the user's go-ahead first. {check.reason} "
+                "Don't call it again now. Report the exact change that is waiting for the user's go-ahead."
             )
+            new_actions.append({
+                "id": tool_call["id"],
+                "tool": tool_call["name"],
+                "args": tool_call["args"],
+                "refused": True,
+                "result": check.reason
+            })
             continue
         result = await execute_tool_safely(tool, tool_call["args"], config)
         observations[tool_call["id"]] = result
@@ -742,8 +749,9 @@ async def final_report_generation(state: AgentState, config: RunnableConfig):
         )
     elif "http" not in findings:
         research_status = (
-            "No web page was retrieved. Say plainly that no web sources were found or could be retrieved, "
-            "whichever the findings show. Don't link or list any web source that isn't in the conversation above."
+            "No web page was retrieved for the latest message. If it needed web sources, say plainly that none were "
+            "found or that they could not be retrieved, whichever the findings show. If company tools alone answered "
+            "it, don't mention web sources. Don't link or list any web source that isn't in the conversation above."
         )
     else:
         research_status = "Web pages were retrieved. Check the findings for searches that failed."
