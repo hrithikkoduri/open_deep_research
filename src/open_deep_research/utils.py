@@ -1,8 +1,10 @@
 """Utility functions and helpers for the Deep Research agent."""
 
 import asyncio
+import json
 import logging
 import os
+import re
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -67,6 +69,21 @@ async def tavily_search(
         config=config
     )
     
+    # Keep the searches that worked when others fail, and report the failed ones
+    failed_searches = [
+        # Leave out links in the error, so they can't be mistaken for a source
+        f"- {query}: {re.sub(r'https?://[^ ]+', '', str(result).splitlines()[0]) if str(result) else type(result).__name__}"
+        for query, result in zip(queries, search_results)
+        if isinstance(result, Exception)
+    ]
+    failure_note = (
+        "SEARCHES THAT FAILED (no results were retrieved for these, which does not mean that nothing exists):\n"
+        + "\n".join(failed_searches)
+    ) if failed_searches else ""
+    search_results = [result for result in search_results if not isinstance(result, Exception)]
+    if not search_results and failure_note:
+        return failure_note
+    
     # Step 2: Deduplicate results by URL to avoid processing the same content multiple times
     unique_results = {}
     for response in search_results:
@@ -87,7 +104,8 @@ async def tavily_search(
         model=configurable.summarization_model,
         max_tokens=configurable.summarization_model_max_tokens,
         api_key=model_api_key,
-        tags=["langsmith:nostream"]
+        tags=["langsmith:nostream"],
+        **get_model_options(configurable.summarization_model)
     ).with_structured_output(Summary).with_retry(
         stop_after_attempt=configurable.max_structured_output_retries
     )
@@ -124,7 +142,8 @@ async def tavily_search(
     
     # Step 7: Format the final output
     if not summarized_results:
-        return "No valid search results found. Please try different search queries or use a different search API."
+        no_results = "No valid search results found. Please try different search queries or use a different search API."
+        return f"{no_results}\n\n{failure_note}".strip()
     
     formatted_output = "Search results: \n\n"
     for i, (url, result) in enumerate(summarized_results.items()):
@@ -133,7 +152,7 @@ async def tavily_search(
         formatted_output += f"SUMMARY:\n{result['content']}\n\n"
         formatted_output += "\n\n" + "-" * 80 + "\n"
     
-    return formatted_output
+    return formatted_output + failure_note
 
 async def tavily_search_async(
     search_queries, 
@@ -152,10 +171,21 @@ async def tavily_search_async(
         config: Runtime configuration for API key access
         
     Returns:
-        List of search result dictionaries from Tavily API
+        One entry per query: the result dictionary from Tavily API, or the exception if that search failed
     """
     # Initialize the Tavily client with API key from config
     tavily_client = AsyncTavilyClient(api_key=get_tavily_api_key(config))
+    
+    # Optionally send searches to another address (the client has no setting for it)
+    if base_url := os.getenv("TAVILY_API_BASE_URL"):
+        create_http_client = tavily_client._client_creator
+        
+        def create_redirected_http_client():
+            http_client = create_http_client()
+            http_client.base_url = base_url
+            return http_client
+        
+        tavily_client._client_creator = create_redirected_http_client
     
     # Create search tasks for parallel execution
     search_tasks = [
@@ -169,7 +199,7 @@ async def tavily_search_async(
     ]
     
     # Execute all search queries in parallel and return results
-    search_results = await asyncio.gather(*search_tasks)
+    search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
     return search_results
 
 async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
@@ -499,8 +529,9 @@ async def load_mcp_tools(
     try:
         client = MultiServerMCPClient(mcp_server_config)
         available_mcp_tools = await client.get_tools()
-    except Exception:
+    except Exception as e:
         # If MCP server connection fails, return empty list
+        logging.warning(f"Could not load tools from the MCP server: {e}")
         return []
     
     # Step 5: Filter and configure tools
@@ -519,6 +550,7 @@ async def load_mcp_tools(
         
         # Wrap tool with authentication handling and add to list
         enhanced_tool = wrap_mcp_authenticate_tool(mcp_tool)
+        enhanced_tool.metadata = {**(enhanced_tool.metadata or {}), "from_mcp": True}
         configured_tools.append(enhanced_tool)
     
     return configured_tools
@@ -596,9 +628,48 @@ async def get_all_tools(config: RunnableConfig):
     
     return tools
 
+def get_tool_name(tool: BaseTool | Dict[str, Any]) -> str:
+    """Return a tool's name, for tool objects and for the search tools built into a model."""
+    return tool.name if hasattr(tool, "name") else tool.get("name", "web_search")
+
+def has_research_tools(tools: list) -> bool:
+    """Tell whether any tool can gather information, beyond the built-in planning tools."""
+    return any(get_tool_name(tool) not in {"ResearchComplete", "think_tool"} for tool in tools)
+
+def describe_tools(tools: list) -> str:
+    """List the tools that gather information or act, one per line, for use in a prompt."""
+    lines = []
+    for available_tool in tools:
+        name = get_tool_name(available_tool)
+        if name == "ResearchComplete":
+            continue
+        description = getattr(available_tool, "description", "") or "Searches the web"
+        lines.append(f"- {name}: {description.strip().splitlines()[0]}")
+    if not has_research_tools(tools):
+        lines.append("- No search tool or other source of information is available right now")
+    return "\n".join(lines)
+
+def needs_action_check(tool: BaseTool | Dict[str, Any]) -> bool:
+    """Tell whether a tool could change something: any MCP tool not declared as read-only."""
+    metadata = getattr(tool, "metadata", None) or {}
+    return bool(metadata.get("from_mcp")) and metadata.get("readOnlyHint") is not True
+
+def format_actions(actions: list[dict]) -> str:
+    """List the actions taken in this conversation for use in a prompt."""
+    if not actions:
+        return "None. Nothing has been changed or sent."
+    return "\n".join(
+        f"- {action['tool']} with {json.dumps(action['args'], ensure_ascii=False)}. Result: {action['result']}"
+        for action in actions
+    )
+
 def get_notes_from_tool_calls(messages: list[MessageLikeRepresentation]):
-    """Extract notes from tool call messages."""
-    return [tool_msg.content for tool_msg in filter_messages(messages, include_types="tool")]
+    """Extract the research results from tool call messages, leaving out planning reflections."""
+    return [
+        tool_msg.content 
+        for tool_msg in filter_messages(messages, include_types="tool") 
+        if tool_msg.name != "think_tool"
+    ]
 
 ##########################
 # Model Provider Native Websearch Utils
@@ -888,6 +959,13 @@ def get_config_value(value):
         return value
     else:
         return value.value
+
+def get_model_options(model_name: str) -> Dict[str, Any]:
+    """Get the extra settings a model needs to work with this agent."""
+    # In Chat Completions, these models only accept tools with reasoning off
+    if model_name.lower().startswith(("openai:gpt-6-sol", "openai:gpt-6-luna")):
+        return {"reasoning_effort": "none"}
+    return {}
 
 def get_api_key_for_model(model_name: str, config: RunnableConfig):
     """Get API key for a specific model from environment or config."""
