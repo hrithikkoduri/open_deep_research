@@ -24,6 +24,12 @@ class ResearchComplete(BaseModel):
 class Summary(BaseModel):
     """Research summary with key findings."""
     
+    publisher: str = Field(
+        description="Who published the page, as the page names it. Empty if the page does not say.",
+    )
+    published: str = Field(
+        description="The date the page carries for itself, as written, such as in a byline or a line like 'Publisher name, March 2024'. Empty if it has none. Never the date of an event the page describes.",
+    )
     summary: str
     key_excerpts: str
 

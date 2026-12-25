@@ -8,6 +8,7 @@ import re
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
+from urllib.parse import urlparse
 
 import aiohttp
 from langchain.chat_models import init_chat_model
@@ -152,11 +153,22 @@ async def tavily_search(
     )
     for i, (url, result) in enumerate(summarized_results.items()):
         formatted_output += f"\n\n--- SOURCE {i+1}: {result['title']} ---\n"
-        formatted_output += f"URL: {url}\n\n"
+        formatted_output += f"URL: {url}\n"
+        if is_government_url(url):
+            formatted_output += "PUBLISHER TYPE: official government site (its domain is reserved for governments)\n"
+        formatted_output += "\n"
         formatted_output += f"{result['label']}:\n{result['content']}\n\n"
         formatted_output += "\n\n" + "-" * 80 + "\n"
     
     return formatted_output + failure_note
+
+def is_government_url(url: str) -> bool:
+    """Check whether a URL is on a domain reserved for governments, such as .gov or .gov.uk."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return False
+    return re.search(r"\.(gov|mil)(\.[a-z]{2})?$", host) is not None
 
 async def tavily_search_async(
     search_queries, 
@@ -230,8 +242,13 @@ async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
         )
         
         # Format the summary with structured sections
+        page_details = ""
+        if summary.publisher.strip():
+            page_details += f"Published by: {summary.publisher.strip()}\n"
+        if summary.published.strip():
+            page_details += f"Publication date: {summary.published.strip()}\n"
         formatted_summary = (
-            f"<summary>\n{summary.summary}\n</summary>\n\n"
+            f"{page_details}<summary>\n{summary.summary}\n</summary>\n\n"
             f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
         )
         
