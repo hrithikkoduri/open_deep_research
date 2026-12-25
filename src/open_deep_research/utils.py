@@ -680,7 +680,10 @@ def format_actions(actions: list[dict]) -> str:
     def describe(action):
         return f"- {action['tool']} with {json.dumps(action['args'], ensure_ascii=False)}."
     
-    done = [f"{describe(action)} Result: {action['result']}" for action in actions if not action.get("refused")]
+    done = [
+        f"{describe(action)} Done at {action.get('done_at', 'an unknown time')}. Result: {action['result']}"
+        for action in actions if not action.get("refused")
+    ]
     refused = [
         f"{describe(action)} Held back at that point, before it ran, because: {action['result']}"
         for action in actions if action.get("refused")

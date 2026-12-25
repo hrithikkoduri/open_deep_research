@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Literal
 
 from langchain.chat_models import init_chat_model
@@ -591,6 +592,7 @@ async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Co
                 "id": tool_call["id"],
                 "tool": tool_call["name"],
                 "args": tool_call["args"],
+                "done_at": f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
                 "result": str(result)
             })
     
