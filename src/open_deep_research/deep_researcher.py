@@ -53,6 +53,7 @@ from open_deep_research.utils import (
     get_model_options,
     get_model_token_limit,
     get_notes_from_tool_calls,
+    get_result_text,
     get_today_str,
     get_tool_name,
     has_research_tools,
@@ -593,7 +594,7 @@ async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Co
                 "tool": tool_call["name"],
                 "args": tool_call["args"],
                 "done_at": f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
-                "result": str(result)
+                "result": get_result_text(result)
             })
     
     # Create tool messages from execution results

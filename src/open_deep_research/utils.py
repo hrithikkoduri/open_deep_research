@@ -675,6 +675,14 @@ def needs_action_check(tool: BaseTool | Dict[str, Any]) -> bool:
     metadata = getattr(tool, "metadata", None) or {}
     return bool(metadata.get("from_mcp")) and metadata.get("readOnlyHint") is not True
 
+def get_result_text(result) -> str:
+    """Return only the text of a tool result, without the block IDs LangChain adds to it."""
+    if isinstance(result, list):
+        texts = [block if isinstance(block, str) else block.get("text") for block in result]
+        if texts and all(texts):
+            return "\n".join(texts)
+    return str(result)
+
 def format_actions(actions: list[dict]) -> str:
     """List the actions done and held back in this conversation for use in a prompt."""
     def describe(action):
